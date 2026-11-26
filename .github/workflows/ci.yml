@@ -1,0 +1,155 @@
+name: CI - Offline & HIL Automation Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_hil_bench:
+        description: "Run live Windows HIL bench job on self-hosted runner"
+        required: false
+        type: boolean
+        default: false
+      ecu_profile:
+        description: "Target ECU profile for HIL execution"
+        required: false
+        type: choice
+        options:
+          - Minimal
+          - Standard
+          - Extended
+        default: Extended
+
+jobs:
+  offline-verification:
+    name: Offline Unit & Integration Suite (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    env:
+      TEST_RUN_HW: "0"
+      TEST_ALLOW_CAN_COMMANDS: "0"
+      TEST_ALLOW_DID_WRITES: "0"
+      TEST_ALLOW_POWER_CONTROL: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check all Python modules
+        run: |
+          python -m py_compile \
+            conftest.py \
+            test_support/*.py \
+            bench_tests/*.py \
+            io_control/conftest.py \
+            io_control/tests/*.py
+
+      - name: Verify pytest test collection
+        run: python -m pytest --collect-only -q
+
+      - name: Run deterministic offline verification suite
+        env:
+          TEST_REPORT_DIR: ${{ runner.temp }}/offline-reports
+        run: |
+          python -m pytest \
+            -m "not hardware and not canoe" \
+            io_control/tests/test_source_inventory.py \
+            io_control/tests/test_io_control_support.py \
+            bench_tests/test_diagnostics_config.py \
+            bench_tests/test_power_supply.py \
+            bench_tests/test_tcp_client.py \
+            bench_tests/test_step_reporting.py \
+            bench_tests/test_can_trace.py -v
+
+      - name: Run full hardware-gated dry run
+        env:
+          TEST_REPORT_DIR: ${{ runner.temp }}/dry-run-reports
+        run: |
+          python -m pytest \
+            --ecu-profile Extended \
+            io_control/tests bench_tests -v \
+            --junitxml=${{ runner.temp }}/junit-offline.xml
+
+      - name: Upload offline test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-test-reports-py${{ matrix.python-version }}
+          path: |
+            ${{ runner.temp }}/junit-offline.xml
+            ${{ runner.temp }}/dry-run-reports/
+          if-no-files-found: ignore
+
+  hil-bench-execution:
+    name: Staged HIL Bench Execution (Example Self-Hosted Runner)
+    needs: offline-verification
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_hil_bench == 'true'
+    runs-on: [self-hosted, Windows, hil-bench]
+
+    env:
+      TEST_RUN_HW: "1"
+      TEST_ALLOW_CAN_COMMANDS: "1"
+      TEST_ALLOW_DID_WRITES: "1"
+      TEST_ALLOW_POWER_CONTROL: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Stage 1 - Bench readiness smoke checks
+        shell: pwsh
+        run: |
+          python -m pytest `
+            bench_tests/test_tcp.py `
+            bench_tests/test_diagnostics.py `
+            bench_tests/test_power_supply.py `
+            bench_tests/test_vt.py -v -s
+
+      - name: Stage 2 - Execute IOControl HIL validation suite
+        shell: pwsh
+        env:
+          TEST_REPORT_DIR: ${{ runner.temp }}\hil-reports
+        run: |
+          python -m pytest `
+            --ecu-profile "${{ inputs.ecu_profile }}" `
+            io_control/tests -v -s `
+            --junitxml="${{ runner.temp }}\junit-hil.xml"
+
+      - name: Upload HIL reports and failed CAN traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hil-bench-reports-${{ inputs.ecu_profile }}
+          path: |
+            ${{ runner.temp }}\junit-hil.xml
+            ${{ runner.temp }}\hil-reports\
+          if-no-files-found: ignore

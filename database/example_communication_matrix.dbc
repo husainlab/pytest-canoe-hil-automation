@@ -1,0 +1,87 @@
+VERSION ""
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: ECU_A TESTER
+
+BO_ 256 ECU_Status: 8 ECU_A
+ SG_ OperatingState : 0|4@1+ (1,0) [0|15] "" TESTER
+
+BO_ 257 IO_ChannelStatus: 8 ECU_A
+ SG_ ChannelState : 0|4@1+ (1,0) [0|7] "" TESTER
+
+BO_ 258 IO_CommandAck: 8 ECU_A
+ SG_ AckStatus : 0|4@1+ (1,0) [0|7] "" TESTER
+
+BO_ 259 IO_FeatureSupport: 8 ECU_A
+ SG_ RemoteControlEnabled : 0|2@1+ (1,0) [0|3] "" TESTER
+
+BO_ 260 IO_ConfigStatus: 8 ECU_A
+ SG_ AutoModeState : 0|2@1+ (1,0) [0|3] "" TESTER
+
+BO_ 512 Control_Command: 8 TESTER
+ SG_ CommandType : 0|4@1+ (1,0) [0|7] "" ECU_A
+
+BO_ 513 Control_FeatureConfig: 8 TESTER
+ SG_ AutoModeRequest : 0|2@1+ (1,0) [0|3] "" ECU_A
+
+BO_ 768 NM_NodeA_Heartbeat: 8 ECU_A
+ SG_ NetworkState : 0|8@1+ (1,0) [0|255] "" TESTER
+
+BA_DEF_ BO_  "GenMsgCycleTime" INT 0 65535;
+BA_DEF_ SG_  "GenSigStartValue" FLOAT 0 100000;
+BA_DEF_DEF_  "GenMsgCycleTime" 0;
+BA_DEF_DEF_  "GenSigStartValue" 0;
+BA_ "GenMsgCycleTime" BO_ 256 100;
+BA_ "GenMsgCycleTime" BO_ 257 100;
+BA_ "GenMsgCycleTime" BO_ 258 100;
+BA_ "GenMsgCycleTime" BO_ 259 500;
+BA_ "GenMsgCycleTime" BO_ 260 500;
+BA_ "GenMsgCycleTime" BO_ 768 200;
+BA_ "GenSigStartValue" SG_ 256 OperatingState 0;
+BA_ "GenSigStartValue" SG_ 257 ChannelState 0;
+BA_ "GenSigStartValue" SG_ 258 AckStatus 0;
+BA_ "GenSigStartValue" SG_ 259 RemoteControlEnabled 0;
+BA_ "GenSigStartValue" SG_ 260 AutoModeState 0;
+BA_ "GenSigStartValue" SG_ 512 CommandType 0;
+BA_ "GenSigStartValue" SG_ 513 AutoModeRequest 0;
+BA_ "GenSigStartValue" SG_ 768 NetworkState 0;
+
+VAL_ 256 OperatingState 0 "Off" 1 "Standby" 2 "IgnitionOn" 3 "Running" 4 "Cranking" 5 "ServiceMode" 6 "FaultSafe" ;
+VAL_ 257 ChannelState 0 "Idle" 1 "Activated" 2 "Deactivated" 3 "Fault" ;
+VAL_ 258 AckStatus 0 "None" 1 "Activating" 2 "Deactivating" 3 "AlreadyActive" 4 "AlreadyInactive" 5 "ChannelFault" ;
+VAL_ 259 RemoteControlEnabled 0 "Disabled" 1 "Enabled" ;
+VAL_ 260 AutoModeState 0 "Off" 1 "On" ;
+VAL_ 512 CommandType 0 "NoOp" 1 "EnableChannel" 2 "DisableChannel" ;
+VAL_ 513 AutoModeRequest 0 "Off" 1 "On" ;

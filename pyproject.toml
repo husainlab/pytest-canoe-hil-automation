@@ -1,0 +1,17 @@
+[tool.pytest.ini_options]
+testpaths = ["io_control/tests", "bench_tests"]
+addopts = "-ra"
+pythonpath = ["."]
+markers = [
+    "hardware: requires the real ECU and Vector HIL bench",
+    "can: requires CAN bus access",
+    "vt: requires VT System IO access",
+    "diag: requires UDS diagnostic transport",
+    "power: requires a programmable PyVISA power supply",
+    "canoe: requires a running CANoe COM server",
+    "canoe_tcp: requires the CAPL TCP bridge in a running CANoe measurement",
+    "report_case: adds module and Test Case metadata to the structured step report",
+]
+
+[tool.pyright]
+extraPaths = [".", ".venv/lib", "venv/Lib/site-packages"]

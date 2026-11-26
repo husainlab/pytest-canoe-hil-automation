@@ -1,0 +1,1030 @@
+/*@!Encoding:1252*/
+
+variables
+{
+  const dword HIL_TCP_PORT = 50051;
+  const dword HIL_SAMPLE_INTERVAL_MS = 100;
+  const long HIL_CHANNEL_COUNT = 16;
+  const long HIL_SYSTEM_VARIABLE_COUNT = 7;
+  const dword HIL_INVALID_SOCKET = 0xFFFFFFFF;
+  const long HIL_WSA_IO_PENDING = 997;
+  const long HIL_SYSVAR_NOT_FOUND = 2;
+  const long HIL_SYSVAR_WRONG_TYPE = 4;
+  dword gListenSocket = HIL_INVALID_SOCKET;
+  dword gClientSocket = HIL_INVALID_SOCKET;
+  long gReceiveResult;
+  long gReceiveSocketError;
+  char gReceiveBuffer[128];
+  char gRequestBuffer[256];
+  char gResponseBuffer[16384];
+  char gSendBuffer[16384];
+  char gQueuedResponse[16384];
+  long gRequestLength = 0;
+  long gSendInProgress = 0;
+  long gCurrentSendKind = 0;
+  long gQueuedCommandResponse = 0;
+  long gSnapshotQueued = 0;
+  char gCandidateChannelNames[16][64] =
+  {
+    "DO_ChannelA",
+    "DO_ChannelB",
+    "DI_ControlSwitch",
+    "DI_ServicePin",
+    "DI_Start",
+    "DI_Ignition",
+    "DI_WakeInput",
+    "DI_InterlockA",
+    "DI_InterlockB",
+    "DO_StatusLed",
+    "DI_01",
+    "DI_02",
+    "DI_03",
+    "AI_01",
+    "AI_02",
+    "AI_03"
+  };
+  long gHasAverage[16];
+  long gHasDigitalOutput[16];
+  double gAverageValues[16];
+  long gDigitalOutputValues[16];
+  long gAverageCount = 0;
+  long gDigitalOutputCount = 0;
+  long gSnapshotSequence = 0;
+  long gSampleError = 0;
+  long gSampleErrorStatus = 0;
+  char gSampleErrorChannel[64];
+  char gSampleErrorProperty[32];
+  long gDiscoveryError = 0;
+  char gDiscoveryErrorChannel[64];
+  char gDiscoveryErrorProperty[32];
+  msTimer gSampleTimer;
+}
+
+void closeClient(dword tcpSocket)
+{
+  long result;
+
+  if (tcpSocket == HIL_INVALID_SOCKET)
+  {
+    return;
+  }
+
+  result = TcpClose(tcpSocket);
+  if (result != 0)
+  {
+    write("HIL bridge: TcpClose failed with %d", result);
+  }
+
+  if (gClientSocket == tcpSocket)
+  {
+    gClientSocket = HIL_INVALID_SOCKET;
+    gRequestLength = 0;
+    gSendInProgress = 0;
+    gCurrentSendKind = 0;
+    gQueuedCommandResponse = 0;
+    gSnapshotQueued = 0;
+  }
+}
+
+void beginSend(dword tcpSocket, char payload[], long sendKind)
+{
+  long result;
+  long socketError;
+
+  if (gSendInProgress)
+  {
+    if (sendKind == 1)
+    {
+      strncpy(gQueuedResponse, payload, elcount(gQueuedResponse));
+      gQueuedCommandResponse = 1;
+    }
+    else
+    {
+      gSnapshotQueued = 1;
+    }
+    return;
+  }
+
+  strncpy(gSendBuffer, payload, elcount(gSendBuffer));
+  gCurrentSendKind = sendKind;
+  gSendInProgress = 1;
+  result = TcpSend(tcpSocket, gSendBuffer, strlen(gSendBuffer));
+  if (result == 0)
+  {
+    gSendInProgress = 0;
+    completeMessageSend(tcpSocket);
+  }
+  else if (result == -1)
+  {
+    socketError = IpGetLastSocketError(tcpSocket);
+    if (socketError != HIL_WSA_IO_PENDING)
+    {
+      write("HIL bridge: TcpSend failed with socket error %d", socketError);
+      gSendInProgress = 0;
+      closeClient(tcpSocket);
+    }
+    else
+    {
+      write("HIL bridge: TcpSend pending, awaiting completion callback");
+    }
+  }
+  else
+  {
+    write("HIL bridge: TcpSend failed with %d", result);
+    gSendInProgress = 0;
+    closeClient(tcpSocket);
+  }
+}
+
+void sendResponse(dword tcpSocket)
+{
+  beginSend(tcpSocket, gResponseBuffer, 1);
+}
+
+void completeMessageSend(dword tcpSocket)
+{
+  long completedKind;
+
+  completedKind = gCurrentSendKind;
+  gCurrentSendKind = 0;
+
+  if (completedKind == 1)
+  {
+    write("HIL bridge: Response sent, waiting for next request");
+    gRequestLength = 0;
+    gRequestBuffer[0] = 0;
+    receiveNext(tcpSocket);
+  }
+
+  if (gQueuedCommandResponse)
+  {
+    gQueuedCommandResponse = 0;
+    beginSend(tcpSocket, gQueuedResponse, 1);
+    return;
+  }
+
+  if (gSnapshotQueued && gClientSocket == tcpSocket)
+  {
+    gSnapshotQueued = 0;
+    buildSnapshotResponse(1);
+    beginSend(tcpSocket, gResponseBuffer, 2);
+  }
+}
+
+void sendSnapshotEvent(dword tcpSocket)
+{
+  if (gSendInProgress || gQueuedCommandResponse)
+  {
+    gSnapshotQueued = 1;
+    return;
+  }
+
+  gSnapshotQueued = 0;
+  buildSnapshotResponse(1);
+  beginSend(tcpSocket, gResponseBuffer, 2);
+}
+
+void receiveNext(dword tcpSocket)
+{
+  gReceiveResult = TcpReceive(tcpSocket, gReceiveBuffer, elcount(gReceiveBuffer));
+  if (gReceiveResult == -1)
+  {
+    gReceiveSocketError = IpGetLastSocketError(tcpSocket);
+    if (gReceiveSocketError != HIL_WSA_IO_PENDING)
+    {
+      write("HIL bridge: TcpReceive failed with socket error %d", gReceiveSocketError);
+      closeClient(tcpSocket);
+    }
+  }
+  else if (gReceiveResult != 0)
+  {
+    write("HIL bridge: TcpReceive failed with %d", gReceiveResult);
+    closeClient(tcpSocket);
+  }
+}
+
+long requestEquals(char expected[])
+{
+  long expectedLength;
+
+  expectedLength = strlen(expected);
+  return strlen(gRequestBuffer) == expectedLength
+      && strncmp(gRequestBuffer, expected, expectedLength) == 0;
+}
+
+long stringEquals(char left[], char right[])
+{
+  long length;
+
+  length = strlen(left);
+  return length == strlen(right) && strncmp(left, right, length) == 0;
+}
+
+long findCandidateChannel(char channelName[])
+{
+  long index;
+  long candidateLength;
+
+  for (index = 0; index < HIL_CHANNEL_COUNT; index++)
+  {
+    candidateLength = strlen(gCandidateChannelNames[index]);
+    if (candidateLength == strlen(channelName)
+        && strncmp(gCandidateChannelNames[index], channelName, candidateLength) == 0)
+    {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
+long findAllowlistedSystemVariable(char sysNamespace[], char variableName[])
+{
+  if (stringEquals(sysNamespace, "IO_ChannelStatus")
+      && stringEquals(variableName, "ChannelState"))
+    return 0;
+  if (stringEquals(sysNamespace, "IO_CommandAck")
+      && stringEquals(variableName, "AckStatus"))
+    return 1;
+  if (stringEquals(sysNamespace, "IO_FeatureSupport")
+      && stringEquals(variableName, "RemoteControlEnabled"))
+    return 2;
+  if (stringEquals(sysNamespace, "ECU_Status")
+      && stringEquals(variableName, "OperatingState"))
+    return 3;
+  if (stringEquals(sysNamespace, "Control_Command")
+      && stringEquals(variableName, "CommandType"))
+    return 4;
+  if (stringEquals(sysNamespace, "ControlBus")
+      && stringEquals(variableName, "OperatingState"))
+    return 5;
+  if (stringEquals(sysNamespace, "SignalGen")
+      && stringEquals(variableName, "DriveFreq"))
+    return 6;
+  return -1;
+}
+
+long isAllowedSystemVariableWrite(long variableIndex, long value)
+{
+  if (variableIndex == 4)
+    return value >= 0 && value <= 2;
+  if (variableIndex == 5)
+    return value >= 1 && value <= 3;
+  if (variableIndex == 6)
+    return value >= 0 && value <= 16383;
+
+  return 0;
+}
+
+long extractRequestField(long requestedField, char fieldValue[], long fieldCapacity)
+{
+  long index;
+  long currentField;
+  long fieldLength;
+  long requestLength;
+  char currentCharacter;
+
+  currentField = 0;
+  fieldLength = 0;
+  requestLength = strlen(gRequestBuffer);
+
+  for (index = 0; index <= requestLength; index++)
+  {
+    if (index == requestLength)
+    {
+      currentCharacter = 0;
+    }
+    else
+    {
+      currentCharacter = gRequestBuffer[index];
+    }
+
+    if (currentCharacter == '|' || currentCharacter == 0)
+    {
+      if (currentField == requestedField)
+      {
+        fieldValue[fieldLength] = 0;
+        return 1;
+      }
+
+      currentField++;
+      fieldLength = 0;
+    }
+    else if (currentField == requestedField)
+    {
+      if (fieldLength >= fieldCapacity - 1)
+      {
+        return 0;
+      }
+      fieldValue[fieldLength] = currentCharacter;
+      fieldLength++;
+    }
+  }
+
+  return 0;
+}
+
+void discoverIoVariables()
+{
+  long index;
+  long status;
+  double averageValue;
+  long digitalOutputValue;
+  char variableName[96];
+
+  gAverageCount = 0;
+  gDigitalOutputCount = 0;
+
+  for (index = 0; index < HIL_CHANNEL_COUNT; index++)
+  {
+    snprintf(variableName, elcount(variableName), "%s::Avg",
+        gCandidateChannelNames[index]);
+    status = SysGetVariableFloat("VTS", variableName, averageValue);
+    if (status == 0)
+    {
+      gHasAverage[index] = 1;
+      gAverageValues[index] = averageValue;
+      gAverageCount++;
+    }
+    else if (status != HIL_SYSVAR_NOT_FOUND
+        && status != HIL_SYSVAR_WRONG_TYPE)
+    {
+      if (gDiscoveryError == 0)
+      {
+        gDiscoveryError = status;
+        strncpy(gDiscoveryErrorChannel, gCandidateChannelNames[index],
+            elcount(gDiscoveryErrorChannel));
+        strncpy(gDiscoveryErrorProperty, "Avg",
+            elcount(gDiscoveryErrorProperty));
+      }
+    }
+
+    snprintf(variableName, elcount(variableName), "%s::DigitalOutput",
+        gCandidateChannelNames[index]);
+    status = SysGetVariableInt("VTS", variableName, digitalOutputValue);
+    if (status == 0)
+    {
+      gHasDigitalOutput[index] = 1;
+      gDigitalOutputValues[index] = digitalOutputValue;
+      gDigitalOutputCount++;
+    }
+    else if (status != HIL_SYSVAR_NOT_FOUND
+        && status != HIL_SYSVAR_WRONG_TYPE)
+    {
+      if (gDiscoveryError == 0)
+      {
+        gDiscoveryError = status;
+        strncpy(gDiscoveryErrorChannel, gCandidateChannelNames[index],
+            elcount(gDiscoveryErrorChannel));
+        strncpy(gDiscoveryErrorProperty, "DigitalOutput",
+            elcount(gDiscoveryErrorProperty));
+      }
+    }
+  }
+}
+
+void recordSampleError(char channelName[], char propertyName[], long status)
+{
+  if (gSampleError == 0)
+  {
+    gSampleError = 1;
+    gSampleErrorStatus = status;
+    strncpy(gSampleErrorChannel, channelName, elcount(gSampleErrorChannel));
+    strncpy(gSampleErrorProperty, propertyName, elcount(gSampleErrorProperty));
+  }
+}
+
+void refreshIoSamples()
+{
+  long index;
+  long status;
+  double averageValue;
+  long digitalOutputValue;
+  char variableName[96];
+
+  gSampleError = 0;
+  for (index = 0; index < HIL_CHANNEL_COUNT; index++)
+  {
+    if (gHasAverage[index])
+    {
+      snprintf(variableName, elcount(variableName), "%s::Avg",
+          gCandidateChannelNames[index]);
+      status = SysGetVariableFloat("VTS", variableName, averageValue);
+      if (status == 0)
+      {
+        gAverageValues[index] = averageValue;
+      }
+      else
+      {
+        recordSampleError(gCandidateChannelNames[index], "Avg", status);
+      }
+    }
+
+    if (gHasDigitalOutput[index])
+    {
+      snprintf(variableName, elcount(variableName), "%s::DigitalOutput",
+          gCandidateChannelNames[index]);
+      status = SysGetVariableInt("VTS", variableName, digitalOutputValue);
+      if (status == 0)
+      {
+        gDigitalOutputValues[index] = digitalOutputValue;
+      }
+      else
+      {
+        recordSampleError(gCandidateChannelNames[index], "DigitalOutput", status);
+      }
+    }
+  }
+  gSnapshotSequence++;
+}
+
+long appendResponse(char fragment[])
+{
+  long availableLength;
+
+  availableLength = elcount(gResponseBuffer) - strlen(gResponseBuffer) - 1;
+  if (availableLength < strlen(fragment))
+  {
+    return 0;
+  }
+
+  strncat(gResponseBuffer, fragment, availableLength);
+  return 1;
+}
+
+void buildSnapshotResponse(long isEvent)
+{
+  long index;
+  long responseLength;
+  char fragment[128];
+
+  if (gDiscoveryError != 0)
+  {
+    if (isEvent)
+    {
+      snprintf(gResponseBuffer, elcount(gResponseBuffer),
+          "EVT|ERROR|DISCOVERY_FAILED|%s|%s|%d\n",
+          gDiscoveryErrorChannel, gDiscoveryErrorProperty, gDiscoveryError);
+    }
+    else
+    {
+      snprintf(gResponseBuffer, elcount(gResponseBuffer),
+          "ERR|DISCOVERY_FAILED|%s|%s|%d\n",
+          gDiscoveryErrorChannel, gDiscoveryErrorProperty, gDiscoveryError);
+    }
+    return;
+  }
+  if (gSampleError != 0)
+  {
+    if (isEvent)
+    {
+      snprintf(gResponseBuffer, elcount(gResponseBuffer),
+          "EVT|ERROR|SAMPLE_FAILED|%s|%s|%d\n",
+          gSampleErrorChannel, gSampleErrorProperty, gSampleErrorStatus);
+    }
+    else
+    {
+      snprintf(gResponseBuffer, elcount(gResponseBuffer),
+          "ERR|SAMPLE_FAILED|%s|%s|%d\n",
+          gSampleErrorChannel, gSampleErrorProperty, gSampleErrorStatus);
+    }
+    return;
+  }
+
+  if (isEvent)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "EVT|SNAPSHOT|seq=%d;", gSnapshotSequence);
+  }
+  else
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "OK|SNAPSHOT|seq=%d;", gSnapshotSequence);
+  }
+  for (index = 0; index < HIL_CHANNEL_COUNT; index++)
+  {
+    if (gHasAverage[index])
+    {
+      snprintf(fragment, elcount(fragment), "%s::Avg=%g;",
+          gCandidateChannelNames[index], gAverageValues[index]);
+      if (!appendResponse(fragment))
+      {
+        strncpy(gResponseBuffer, "ERR|SNAPSHOT_TOO_LARGE\n",
+            elcount(gResponseBuffer));
+        return;
+      }
+    }
+
+    if (gHasDigitalOutput[index])
+    {
+      snprintf(fragment, elcount(fragment), "%s::DigitalOutput=%d;",
+          gCandidateChannelNames[index], gDigitalOutputValues[index]);
+      if (!appendResponse(fragment))
+      {
+        strncpy(gResponseBuffer, "ERR|SNAPSHOT_TOO_LARGE\n",
+            elcount(gResponseBuffer));
+        return;
+      }
+    }
+  }
+
+  responseLength = strlen(gResponseBuffer);
+  if (responseLength > 0)
+  {
+    gResponseBuffer[responseLength - 1] = '\n';
+  }
+}
+
+void buildIoReadResponse()
+{
+  char channelName[64];
+  char propertyName[32];
+  char variableName[96];
+  long channelIndex;
+  long status;
+  long digitalOutputValue;
+  double averageValue;
+  char extraField[8];
+
+  if (!extractRequestField(2, channelName, elcount(channelName))
+      || !extractRequestField(3, propertyName, elcount(propertyName))
+      || extractRequestField(4, extraField, elcount(extraField)))
+  {
+    strncpy(gResponseBuffer, "ERR|INVALID_IO_REQUEST\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  channelIndex = findCandidateChannel(channelName);
+  if (channelIndex < 0)
+  {
+    strncpy(gResponseBuffer, "ERR|IO_NOT_ALLOWLISTED\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  if (stringEquals(propertyName, "Avg") && gHasAverage[channelIndex])
+  {
+    snprintf(variableName, elcount(variableName), "%s::Avg", channelName);
+    status = SysGetVariableFloat("VTS", variableName, averageValue);
+    if (status == 0)
+    {
+      snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|FLOAT|%g\n",
+          averageValue);
+      return;
+    }
+  }
+  else if (stringEquals(propertyName, "DigitalOutput")
+      && gHasDigitalOutput[channelIndex])
+  {
+    snprintf(variableName, elcount(variableName), "%s::DigitalOutput",
+        channelName);
+    status = SysGetVariableInt("VTS", variableName, digitalOutputValue);
+    if (status == 0)
+    {
+      snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n",
+          digitalOutputValue);
+      return;
+    }
+  }
+  else
+  {
+    strncpy(gResponseBuffer, "ERR|IO_PROPERTY_NOT_AVAILABLE\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  snprintf(gResponseBuffer, elcount(gResponseBuffer),
+      "ERR|IO_READ_FAILED|%s|%s|%d\n", channelName, propertyName, status);
+}
+
+void buildIoWriteResponse()
+{
+  char channelName[64];
+  char requestedValueText[8];
+  char variableName[96];
+  long channelIndex;
+  long requestedValue;
+  long actualValue;
+  long status;
+  char extraField[8];
+
+  if (!extractRequestField(2, channelName, elcount(channelName))
+      || !extractRequestField(3, requestedValueText,
+          elcount(requestedValueText))
+      || extractRequestField(4, extraField, elcount(extraField)))
+  {
+    strncpy(gResponseBuffer, "ERR|INVALID_IO_REQUEST\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+  if (stringEquals(requestedValueText, "0"))
+  {
+    requestedValue = 0;
+  }
+  else if (stringEquals(requestedValueText, "1"))
+  {
+    requestedValue = 1;
+  }
+  else
+  {
+    strncpy(gResponseBuffer, "ERR|INVALID_DIGITAL_OUTPUT_VALUE\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  channelIndex = findCandidateChannel(channelName);
+  if (channelIndex < 0)
+  {
+    strncpy(gResponseBuffer, "ERR|IO_NOT_ALLOWLISTED\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+  if (!gHasDigitalOutput[channelIndex])
+  {
+    strncpy(gResponseBuffer, "ERR|IO_PROPERTY_NOT_AVAILABLE\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  snprintf(variableName, elcount(variableName), "%s::DigitalOutput",
+      channelName);
+  status = SysSetVariableInt("VTS", variableName, requestedValue);
+  if (status != 0)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "ERR|IO_WRITE_FAILED|%s|DigitalOutput|%d\n", channelName, status);
+    return;
+  }
+
+  status = SysGetVariableInt("VTS", variableName, actualValue);
+  if (status != 0)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "ERR|IO_READBACK_FAILED|%s|DigitalOutput|%d\n", channelName, status);
+    return;
+  }
+  gDigitalOutputValues[channelIndex] = actualValue;
+  snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n",
+      actualValue);
+}
+
+void buildSystemVariableReadResponse()
+{
+  char sysNamespace[64];
+  char variableName[96];
+  long variableIndex;
+  long value;
+  long status;
+  char extraField[8];
+
+  if (!extractRequestField(2, sysNamespace, elcount(sysNamespace))
+      || !extractRequestField(3, variableName, elcount(variableName))
+      || extractRequestField(4, extraField, elcount(extraField)))
+  {
+    strncpy(gResponseBuffer, "ERR|INVALID_SYSVAR_REQUEST\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  variableIndex = findAllowlistedSystemVariable(sysNamespace, variableName);
+  if (variableIndex < 0)
+  {
+    strncpy(gResponseBuffer, "ERR|SYSVAR_NOT_ALLOWLISTED\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  status = SysGetVariableInt(sysNamespace, variableName, value);
+  if (status != 0)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "ERR|SYSVAR_READ_FAILED|%s|%s|%d\n",
+        sysNamespace, variableName, status);
+    return;
+  }
+
+  snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n", value);
+}
+
+void buildSystemVariableWriteResponse()
+{
+  char sysNamespace[64];
+  char variableName[96];
+  char valueText[8];
+  long variableIndex;
+  long requestedValue;
+  long valueLength;
+  long valueOffset;
+  long actualValue;
+  long status;
+  char currentValueCharacter;
+  char extraField[8];
+
+  if (!extractRequestField(2, sysNamespace, elcount(sysNamespace))
+      || !extractRequestField(3, variableName, elcount(variableName))
+      || !extractRequestField(4, valueText, elcount(valueText))
+      || extractRequestField(5, extraField, elcount(extraField)))
+  {
+    strncpy(gResponseBuffer, "ERR|INVALID_SYSVAR_REQUEST\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  variableIndex = findAllowlistedSystemVariable(sysNamespace, variableName);
+  if (variableIndex < 0)
+  {
+    strncpy(gResponseBuffer, "ERR|SYSVAR_NOT_ALLOWLISTED\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+  if (variableIndex < 4)
+  {
+    strncpy(gResponseBuffer, "ERR|SYSVAR_READ_ONLY\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  valueLength = strlen(valueText);
+  if (valueLength == 0)
+  {
+    strncpy(gResponseBuffer, "ERR|INVALID_SYSVAR_VALUE\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+  requestedValue = 0;
+  for (valueOffset = 0; valueOffset < valueLength; valueOffset++)
+  {
+    currentValueCharacter = valueText[valueOffset];
+    if (currentValueCharacter < '0' || currentValueCharacter > '9')
+    {
+      strncpy(gResponseBuffer, "ERR|INVALID_SYSVAR_VALUE\n",
+          elcount(gResponseBuffer));
+      return;
+    }
+    requestedValue = requestedValue * 10
+        + currentValueCharacter - '0';
+  }
+
+  if (!isAllowedSystemVariableWrite(variableIndex, requestedValue))
+  {
+    strncpy(gResponseBuffer, "ERR|SYSVAR_VALUE_NOT_ALLOWED\n",
+        elcount(gResponseBuffer));
+    return;
+  }
+
+  status = SysSetVariableInt(sysNamespace, variableName, requestedValue);
+  if (status != 0)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "ERR|SYSVAR_WRITE_FAILED|%s|%s|%d\n",
+        sysNamespace, variableName, status);
+    return;
+  }
+
+  status = SysGetVariableInt(sysNamespace, variableName, actualValue);
+  if (status != 0)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "ERR|SYSVAR_READBACK_FAILED|%s|%s|%d\n",
+        sysNamespace, variableName, status);
+    return;
+  }
+  if (actualValue != requestedValue)
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "ERR|SYSVAR_READBACK_MISMATCH|%s|%s|%d|%d\n",
+        sysNamespace, variableName, requestedValue, actualValue);
+    return;
+  }
+
+  snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n",
+      actualValue);
+}
+
+void processRequest(dword tcpSocket)
+{
+  long switchValue;
+  float measurement;
+
+  if (requestEquals("PING"))
+  {
+    strncpy(gResponseBuffer, "OK|PONG|HIL_VT_IO|2\n",
+        elcount(gResponseBuffer));
+  }
+  else if (requestEquals("CAPS"))
+  {
+    snprintf(gResponseBuffer, elcount(gResponseBuffer),
+        "OK|CAPS|protocol=2;candidate_channels=%d;digital_outputs=%d;"
+        "averages=%d;sample_period_ms=%d;stream=push;snapshot=ro;"
+        "system_variables=%d\n",
+        HIL_CHANNEL_COUNT, gDigitalOutputCount, gAverageCount,
+        HIL_SAMPLE_INTERVAL_MS, HIL_SYSTEM_VARIABLE_COUNT);
+  }
+  else if (requestEquals("GET|SNAPSHOT"))
+  {
+    buildSnapshotResponse(0);
+  }
+  else if (strncmp(gRequestBuffer, "GET|IO|", 7) == 0)
+  {
+    buildIoReadResponse();
+  }
+  else if (strncmp(gRequestBuffer, "SET|IO|", 7) == 0)
+  {
+    buildIoWriteResponse();
+  }
+  else if (strncmp(gRequestBuffer, "GET|SYSVAR|", 11) == 0)
+  {
+    buildSystemVariableReadResponse();
+  }
+  else if (strncmp(gRequestBuffer, "SET|SYSVAR|", 11) == 0)
+  {
+    buildSystemVariableWriteResponse();
+  }
+  else if (requestEquals("GET|CONTROL_SWITCH"))
+  {
+    switchValue = @sysvar::VTS::DI_ControlSwitch::DigitalOutput;
+    snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n", switchValue);
+  }
+  else if (requestEquals("GET|OUTPUT_A_VOLTAGE"))
+  {
+    measurement = @sysvar::VTS::DO_ChannelA::Avg;
+    snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|FLOAT|%f\n", measurement);
+  }
+  else if (requestEquals("GET|OUTPUT_B_VOLTAGE"))
+  {
+    measurement = @sysvar::VTS::DO_ChannelB::Avg;
+    snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|FLOAT|%f\n", measurement);
+  }
+  else if (requestEquals("SET|CONTROL_SWITCH|0"))
+  {
+    @sysvar::VTS::DI_ControlSwitch::DigitalOutput = 0;
+    switchValue = @sysvar::VTS::DI_ControlSwitch::DigitalOutput;
+    snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n", switchValue);
+  }
+  else if (requestEquals("SET|CONTROL_SWITCH|1"))
+  {
+    @sysvar::VTS::DI_ControlSwitch::DigitalOutput = 1;
+    switchValue = @sysvar::VTS::DI_ControlSwitch::DigitalOutput;
+    snprintf(gResponseBuffer, elcount(gResponseBuffer), "OK|INT|%d\n", switchValue);
+  }
+  else
+  {
+    strncpy(gResponseBuffer, "ERR|UNKNOWN_COMMAND\n", elcount(gResponseBuffer));
+  }
+
+  sendResponse(tcpSocket);
+}
+
+on start
+{
+  dword loopbackAddress;
+
+  write("HIL bridge: Starting");
+
+  loopbackAddress = 0;
+  gListenSocket = TcpOpen(loopbackAddress, HIL_TCP_PORT);
+  if (gListenSocket == HIL_INVALID_SOCKET)
+  {
+    write("HIL bridge: TcpOpen failed");
+    return;
+  }
+
+  if (TcpListen(gListenSocket) != 0)
+  {
+    write("HIL bridge: TcpListen failed");
+    TcpClose(gListenSocket);
+    gListenSocket = HIL_INVALID_SOCKET;
+    return;
+  }
+
+  write("HIL bridge: Listening on 0.0.0.0:%d", HIL_TCP_PORT);
+  discoverIoVariables();
+  refreshIoSamples();
+  setTimer(gSampleTimer, HIL_SAMPLE_INTERVAL_MS);
+  write("HIL bridge: Discovered %d DigitalOutput and %d Avg variables",
+      gDigitalOutputCount, gAverageCount);
+}
+
+on timer gSampleTimer
+{
+  refreshIoSamples();
+  if (gClientSocket != HIL_INVALID_SOCKET)
+  {
+    sendSnapshotEvent(gClientSocket);
+  }
+  setTimer(gSampleTimer, HIL_SAMPLE_INTERVAL_MS);
+}
+
+on stopMeasurement
+{
+  cancelTimer(gSampleTimer);
+  if (gClientSocket != HIL_INVALID_SOCKET)
+  {
+    closeClient(gClientSocket);
+  }
+  if (gListenSocket != HIL_INVALID_SOCKET)
+  {
+    TcpClose(gListenSocket);
+    gListenSocket = HIL_INVALID_SOCKET;
+  }
+}
+
+void OnTcpListen(dword tcpSocket, long result)
+{
+  dword acceptedSocket;
+  long socketError;
+
+  if (result != 0)
+  {
+    socketError = IpGetLastSocketError(tcpSocket);
+    write("HIL bridge: listen callback failed with socket error %d", socketError);
+    return;
+  }
+
+  acceptedSocket = TcpAccept(tcpSocket);
+  if (acceptedSocket == HIL_INVALID_SOCKET)
+  {
+    write("HIL bridge: TcpAccept failed");
+    return;
+  }
+
+  if (gClientSocket != HIL_INVALID_SOCKET)
+  {
+    write("HIL bridge: rejecting concurrent client");
+    TcpClose(acceptedSocket);
+    return;
+  }
+
+  gClientSocket = acceptedSocket;
+  gRequestLength = 0;
+  gRequestBuffer[0] = 0;
+  write("HIL bridge: Client connected");
+  receiveNext(gClientSocket);
+}
+
+void OnTcpReceive(
+  dword tcpSocket,
+  long result,
+  dword address,
+  dword port,
+  char buffer[],
+  dword size)
+{
+  long index;
+  char currentCharacter;
+
+  if (result != 0)
+  {
+    write("HIL bridge: receive callback failed with %d", result);
+    closeClient(tcpSocket);
+    return;
+  }
+  if (size == 0)
+  {
+    write("HIL bridge: receive EOF");
+    closeClient(tcpSocket);
+    return;
+  }
+
+  for (index = 0; index < size; index++)
+  {
+    currentCharacter = buffer[index];
+    if (currentCharacter == '\r')
+    {
+      continue;
+    }
+    if (currentCharacter == '\n')
+    {
+      gRequestBuffer[gRequestLength] = 0;
+      write("HIL bridge: Request: %s", gRequestBuffer);
+      processRequest(tcpSocket);
+      return;
+    }
+    if (currentCharacter == 0 || gRequestLength >= elcount(gRequestBuffer) - 1)
+    {
+      strncpy(gResponseBuffer, "ERR|INVALID_OR_LONG_REQUEST\n", elcount(gResponseBuffer));
+      sendResponse(tcpSocket);
+      return;
+    }
+
+    gRequestBuffer[gRequestLength] = currentCharacter;
+    gRequestLength++;
+  }
+
+  receiveNext(tcpSocket);
+}
+
+void OnTcpSend(dword tcpSocket, long result, char buffer[], dword size)
+{
+  if (result != 0)
+  {
+    write("HIL bridge: send callback failed with %d", result);
+    closeClient(tcpSocket);
+  }
+  else
+  {
+    gSendInProgress = 0;
+    completeMessageSend(tcpSocket);
+  }
+}

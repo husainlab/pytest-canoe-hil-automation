@@ -1,0 +1,7 @@
+pywin32>=306; sys_platform == "win32"
+python-can>=4.3,<5
+can-isotp>=2.0,<3
+udsoncan>=1.23,<2
+cantools>=39,<41
+pyvisa>=1.14,<2
+pytest>=8.0

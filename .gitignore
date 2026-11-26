@@ -1,0 +1,35 @@
+# Byte-compiled / caches
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# CAN/diagnostic databases & Vector configs (keep example matrices)
+*.dbc
+!database/example_*.dbc
+*.cdd
+*.ldf
+*.vtcfg
+*.cbf
+*.xml
+*.xlsx
+
+# Generated test outputs, CAN traces, and logs
+*.asc
+reports/
+*/reports/
+logs/
+*.log
+*.html
+*.json
+!pyproject.toml
+
+# OS / IDE artifacts
+.DS_Store
+.vscode/
+.idea/
